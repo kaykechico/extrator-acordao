@@ -11,9 +11,12 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
-import pymupdf as fitz
-
-fitz.TOOLS.mupdf_display_errors(False)
+try:
+    import pymupdf as fitz
+except ImportError:
+    fitz = None
+else:
+    fitz.TOOLS.mupdf_display_errors(False)
 
 FIND_CNJ_PATTERN = re.compile(
     r"(?<!\d)\d{7}(?:\s?[-\u2010-\u2015\u2212]?\s?\d{2}\s?\.\s?\d{4}(?:\s?\.\s?)?\d\s?\.\s?\d{2}\s?\.\s?\d{4}|\d{13})(?!\d)",
@@ -90,7 +93,7 @@ def extract_text_from_pdf(path: Path, name: str, ocr: bool = False) -> dict:
                 return make_row(path, name, ERROR, "O arquivo não é um PDF.")
             if doc.needs_pass:
                 return make_row(path, name, ENCRYPTED)
-            pages, ocr_error = [], ""
+            pages, ocr_error, scanned = [], "", 0
             for page in doc:
                 text = page.get_text()
                 if ocr and not ocr_error and not text.strip():
@@ -98,7 +101,9 @@ def extract_text_from_pdf(path: Path, name: str, ocr: bool = False) -> dict:
                         text = page.get_text(textpage=page.get_textpage_ocr(language=OCR_LANGUAGE, full=True))
                     except Exception as e:
                         ocr_error = f"OCR falhou: {e}"
+                scanned += not text.strip() and any(b["type"] == 1 for b in page.get_text("dict")["blocks"])
                 pages.append(text)
+            unread = f"{scanned} de {len(pages)} páginas são imagem sem texto lido." if scanned else ""
             damaged = doc.is_repaired or bool(fitz.TOOLS.mupdf_warnings())
     except fitz.EmptyFileError:
         return make_row(path, name, ERROR, "Arquivo vazio.")
@@ -107,7 +112,7 @@ def extract_text_from_pdf(path: Path, name: str, ocr: bool = False) -> dict:
     except Exception as e:
         return make_row(path, name, ERROR, str(e))
     text = clean_extracted_text(" ".join(pages))
-    details = " ".join(filter(None, [ocr_error, "PDF danificado: o texto pode estar incompleto." if damaged else ""]))
+    details = " ".join(filter(None, [ocr_error, unread, "PDF danificado: o texto pode estar incompleto." if damaged else ""]))
     return make_row(path, name, SUCCESS if text else ERROR if ocr_error else EMPTY, details, text)
 
 
@@ -270,6 +275,10 @@ def ocr_available() -> bool:
 
 def main(base_dir: Path = BASE_DIR) -> int:
     input_dir, output_path = base_dir / "pdfs", base_dir / "processos_extraidos.xlsx"
+    missing = [name for name, found in (("pymupdf", fitz), ("openpyxl", importlib.util.find_spec("openpyxl"))) if not found]
+    if missing:
+        logger.error(f"Dependência ausente: {', '.join(missing)}. Execute: pip install -r requirements.txt")
+        return 1
     if not input_dir.is_dir():
         input_dir.mkdir()
         logger.warning(f"Pasta criada: {input_dir}. Coloque os PDFs nela e execute novamente.")
@@ -279,9 +288,6 @@ def main(base_dir: Path = BASE_DIR) -> int:
             open(output_path, "ab").close()
     except OSError as e:
         logger.error(f"Não é possível gravar em {output_path} ({type(e).__name__}). Feche a planilha e execute novamente.")
-        return 1
-    if importlib.util.find_spec("openpyxl") is None:
-        logger.error("Dependência ausente: openpyxl. Execute: pip install -r requirements.txt")
         return 1
 
     start = time.perf_counter()

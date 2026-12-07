@@ -243,6 +243,35 @@ def test_extract_uses_ocr_only_on_pages_without_text(tmp_path, monkeypatch):
     assert row["Status"] == "Sucesso" and row["Detalhes"] == ""
 
 
+def test_extract_warns_about_scanned_pages_it_could_not_read(tmp_path):
+    doc = mod.fitz.open()
+    doc.new_page().insert_text((72, 72), "texto")
+    pix = mod.fitz.Pixmap(mod.fitz.csRGB, mod.fitz.IRect(0, 0, 10, 10))
+    doc.new_page().insert_image(mod.fitz.Rect(0, 0, 100, 100), pixmap=pix)
+    doc.save(tmp_path / "misto.pdf")
+    doc.close()
+
+    row = _extract(tmp_path / "misto.pdf", "misto.pdf", False)
+
+    assert row["Status"] == "Sucesso"
+    assert "1 de 2 páginas" in row["Detalhes"]
+
+
+def test_extract_counts_inline_image_pages(tmp_path):
+    doc = mod.fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "x")
+    inline = b"q 100 0 0 100 0 0 cm BI /W 4 /H 4 /CS /RGB /BPC 8 ID " + b"\x80" * 48 + b" EI Q"
+    doc.update_stream(page.get_contents()[0], inline)
+    doc.save(tmp_path / "inline.pdf")
+    doc.close()
+
+    row = _extract(tmp_path / "inline.pdf", "inline.pdf", False)
+
+    assert row["Status"] == "Sem texto"
+    assert "1 de 1 páginas" in row["Detalhes"]
+
+
 def test_main_exit_codes_and_no_temp_left(tmp_path):
     out = tmp_path / "processos_extraidos.xlsx"
     assert mod.main(tmp_path) == 1
@@ -289,6 +318,19 @@ def test_script_runs_without_options_and_refuses_old_ones(tmp_path):
     assert not out.exists()
     assert run() == 0
     assert [c.value for c in load_workbook(out).active[2]][1] == VALID_A
+
+
+def test_script_explains_missing_pymupdf(tmp_path):
+    script = tmp_path / SCRIPT.name
+    shutil.copy(SCRIPT, script)
+    (tmp_path / "pdfs").mkdir()
+    (tmp_path / "pymupdf.py").write_text("raise ImportError('sem pymupdf')")
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+    result = subprocess.run([sys.executable, "-B", str(script)], capture_output=True, timeout=120, creationflags=flags)
+
+    assert result.returncode == 1
+    assert b"ausente: pymupdf." in result.stdout
 
 
 def test_export_to_excel_keeps_data_when_output_is_locked(tmp_path, monkeypatch):

@@ -33,14 +33,14 @@ O script não tem opções de linha de comando. Se receber algum argumento, exib
 | Número do Processo | CNJ do nome do arquivo ou, na falta dele, o primeiro CNJ válido do texto |
 | Outros Processos | Demais números CNJ citados no texto |
 | Status | Sucesso, Criptografado, Sem texto ou Erro |
-| Detalhes | Motivo do erro ou aviso, como arquivo vazio, arquivo que não é PDF ou PDF danificado |
+| Detalhes | Motivo do erro ou aviso, como arquivo vazio, arquivo que não é PDF, PDF danificado ou páginas escaneadas sem leitura |
 | Conteúdo | Texto integral do acórdão |
 
 Todo número CNJ é validado pelo dígito verificador. Textos com mais de 32.767 caracteres, o limite de uma célula do Excel, continuam nas colunas `Conteúdo (2)`, `Conteúdo (3)` e seguintes. Todas as linhas são mantidas, inclusive as de processos repetidos.
 
 ## Comportamento automático
 
-- **OCR:** ativado quando o Tesseract com o idioma português está na pasta padrão de instalação, no PATH ou na pasta indicada em `TESSDATA_PREFIX`. Sem ele, PDFs compostos só por páginas escaneadas recebem o status Sem texto, e o log indica a instalação do Tesseract. Em PDFs que misturam texto e páginas escaneadas, as páginas escaneadas são ignoradas.
+- **OCR:** ativado quando o Tesseract com o idioma português está na pasta padrão de instalação, no PATH ou na pasta indicada em `TESSDATA_PREFIX`. Sem ele, PDFs compostos só por páginas escaneadas recebem o status Sem texto, e o log indica a instalação do Tesseract. Em PDFs que misturam texto e páginas escaneadas, o texto lido é mantido e a coluna Detalhes informa quantas páginas ficaram sem leitura.
 - **PDFs com senha:** recebem o status Criptografado. Para processá-los, salve uma cópia sem senha na pasta.
 - **Links:** um arquivo acessível por link simbólico ou junção é lido uma única vez.
 - **Paralelismo:** a quantidade de processos depende do número e do tamanho dos PDFs. Cada PDF é lido em um processo isolado, de modo que um arquivo que derrube o leitor gera Erro apenas na própria linha.
