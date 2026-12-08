@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import time
 import shutil
 import subprocess
 import sys
@@ -89,6 +90,18 @@ def test_split_content_respects_excel_limit():
     chunks = mod.split_content("😀" * limit)
     assert "".join(chunks) == "😀" * limit
     assert all(len(c.encode("utf-16-le")) // 2 <= limit for c in chunks)
+
+
+def _make_image_pdf(path, pages, text=""):
+    doc = mod.fitz.open()
+    pix = mod.fitz.Pixmap(mod.fitz.csRGB, mod.fitz.IRect(0, 0, 10, 10))
+    for _ in range(pages):
+        page = doc.new_page()
+        page.insert_image(mod.fitz.Rect(0, 0, 100, 100), pixmap=pix)
+        if text:
+            page.insert_text((72, 200), text)
+    doc.save(path)
+    doc.close()
 
 
 def _make_pdf(path, text, password=""):
@@ -188,11 +201,17 @@ def test_get_pdf_files_skips_linked_copies(tmp_path):
     assert [f.relative_to(tmp_path) for f in files] == [Path("sub/x.pdf")]
 
 
+def _no_default_tesseract(monkeypatch, folder):
+    for name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        monkeypatch.setenv(name, str(folder))
+    monkeypatch.delenv("TESSDATA_PREFIX", raising=False)
+
+
 def test_ocr_available_needs_portuguese(tmp_path, monkeypatch):
     def no_tesseract():
         raise RuntimeError("sem tesseract")
 
-    monkeypatch.setenv("ProgramFiles", str(tmp_path / "vazio"))
+    _no_default_tesseract(monkeypatch, tmp_path / "vazio")
     monkeypatch.setattr(mod.fitz, "get_tessdata", no_tesseract)
     assert not mod.ocr_available()
     monkeypatch.setattr(mod.fitz, "get_tessdata", lambda: str(tmp_path))
@@ -205,6 +224,8 @@ def test_ocr_available_finds_default_windows_install(tmp_path, monkeypatch):
     tessdata = tmp_path / "Tesseract-OCR" / "tessdata"
     tessdata.mkdir(parents=True)
     (tessdata / "por.traineddata").write_bytes(b"")
+    _no_default_tesseract(monkeypatch, tmp_path / "vazio")
+    monkeypatch.setattr(mod.fitz, "get_tessdata", lambda: str(tmp_path / "vazio"))
     monkeypatch.setenv("ProgramFiles", str(tmp_path))
     monkeypatch.setenv("TESSDATA_PREFIX", "")
 
@@ -224,10 +245,7 @@ def test_main_turns_on_ocr_when_tesseract_is_installed(tmp_path, monkeypatch):
 
 def test_extract_uses_ocr_only_on_pages_without_text(tmp_path, monkeypatch):
     scan = tmp_path / "scan.pdf"
-    blank = mod.fitz.open()
-    blank.new_page()
-    blank.save(scan)
-    blank.close()
+    _make_image_pdf(scan, 1)
 
     def no_tesseract(*args, **kwargs):
         raise RuntimeError("sem tesseract")
@@ -269,7 +287,7 @@ def test_extract_counts_inline_image_pages(tmp_path):
     row = _extract(tmp_path / "inline.pdf", "inline.pdf", False)
 
     assert row["Status"] == "Sem texto"
-    assert "1 de 1 páginas" in row["Detalhes"]
+    assert "1 de 1 página é imagem" in row["Detalhes"]
 
 
 def test_main_exit_codes_and_no_temp_left(tmp_path):
@@ -381,3 +399,257 @@ def test_export_to_excel_splits_long_content_and_blocks_formulas(tmp_path):
     assert ws.cell(2, 1).data_type == "s"
     assert ws.cell(2, 1).quotePrefix
     assert len(values[-1]) == 5
+
+
+def test_clean_extracted_text_keeps_words_apart_and_fixes_ligatures():
+    assert mod.clean_extracted_text("palavra1\x0cpalavra2") == "palavra1 palavra2"
+    assert mod.clean_extracted_text("palavra1\x0bpalavra2") == "palavra1 palavra2"
+    assert mod.clean_extracted_text("\ufb01m do \ufb02uxo") == "fim do fluxo"
+
+
+@pytest.mark.parametrize("text", ["001234-14.2020.8.19.0001", "001234- 14.2020.8.19.0001"])
+def test_find_cnj_numbers_restores_missing_leading_zero(text):
+    assert mod.find_cnj_numbers(f"Nº: {text} fim") == [VALID_A]
+
+
+@pytest.mark.parametrize("text", [
+    "0001234-14.\xa02020.8.19.0001.pdf",
+    "0001234-14.  2020.8.19.0001.pdf",
+    "0001234\xad14.2020.8.19.0001",
+    "0001234-14.2020\u200b.8.19.0001",
+])
+def test_find_cnj_numbers_normalizes_unicode_spaces(text):
+    assert mod.find_cnj_numbers(text) == [VALID_A]
+
+
+def test_find_cnj_numbers_splits_glued_numbers():
+    assert mod.find_cnj_numbers(f"tabela {VALID_A}{VALID_B} fim") == [VALID_A, VALID_B]
+
+
+def test_validate_cnj_rejects_non_ascii_digits():
+    digits = "".join(chr(0x660 + int(d)) for d in "00012341420208190001")
+    assert not mod.validate_cnj(digits)
+
+
+def test_make_row_keeps_every_number_from_the_file_name():
+    row = mod.make_row(Path(f"{VALID_A} e {VALID_B}.pdf"), "x.pdf", "Criptografado")
+    assert row["Número do Processo"] == VALID_A
+    assert row["Outros Processos"] == VALID_B
+
+
+def _fake_text(monkeypatch, raw, ocr_text="texto do OCR", fail_first=False):
+    real_get_text = mod.fitz.Page.get_text
+    calls = []
+
+    def get_text(self, *args, **kwargs):
+        if "textpage" in kwargs:
+            return ocr_text
+        return raw if not args else real_get_text(self, *args, **kwargs)
+
+    def get_textpage_ocr(self, **kwargs):
+        calls.append(1)
+        if fail_first and len(calls) == 1:
+            raise RuntimeError("falha local")
+        return object()
+
+    monkeypatch.setattr(mod.fitz.Page, "get_text", get_text)
+    monkeypatch.setattr(mod.fitz.Page, "get_textpage_ocr", get_textpage_ocr)
+    return calls
+
+
+def test_extract_flags_garbled_text_and_reads_it_with_ocr(tmp_path, monkeypatch):
+    _make_pdf(tmp_path / "g.pdf", "x")
+    _fake_text(monkeypatch, "\x01\x02\x03" * 20 + " carimbo legível")
+
+    row = _extract(tmp_path / "g.pdf", "g.pdf", False)
+    assert row["Status"] == "Sucesso" and "codificação ilegível" in row["Detalhes"]
+
+    row = _extract(tmp_path / "g.pdf", "g.pdf", True)
+    assert row["Conteúdo"] == "texto do OCR" and row["Detalhes"] == ""
+
+
+def test_extract_treats_signature_lines_as_empty(tmp_path, monkeypatch):
+    _make_image_pdf(tmp_path / "s.pdf", 1, text="_____")
+
+    row = _extract(tmp_path / "s.pdf", "s.pdf", False)
+    assert row["Status"] == "Sem texto" and "1 de 1 página é imagem" in row["Detalhes"]
+
+    calls = _fake_text(monkeypatch, "_____ \x00")
+    assert _extract(tmp_path / "s.pdf", "s.pdf", True)["Conteúdo"] == "texto do OCR"
+    assert calls
+
+
+def test_extract_keeps_trying_ocr_after_one_page_fails(tmp_path, monkeypatch):
+    _make_image_pdf(tmp_path / "m.pdf", 3)
+    _fake_text(monkeypatch, "", ocr_text="lido", fail_first=True)
+
+    row = _extract(tmp_path / "m.pdf", "m.pdf", True)
+
+    assert row["Status"] == "Sucesso" and row["Conteúdo"] == "lido lido"
+    assert row["Detalhes"].startswith("OCR falhou em 1 página: falha local")
+
+
+def test_extract_skips_ocr_on_blank_pages(tmp_path, monkeypatch):
+    blank = mod.fitz.open()
+    blank.new_page()
+    blank.save(tmp_path / "b.pdf")
+    blank.close()
+    calls = _fake_text(monkeypatch, "")
+
+    assert _extract(tmp_path / "b.pdf", "b.pdf", True)["Status"] == "Sem texto"
+    assert not calls
+
+
+def _symlink_or_skip(link, target, is_dir):
+    try:
+        os.symlink(target, link, target_is_directory=is_dir)
+    except OSError:
+        pytest.skip("sem permissão para criar link simbólico")
+
+
+def test_get_pdf_files_follows_directory_symlinks_once(tmp_path):
+    outside, root = tmp_path / "fora", tmp_path / "pdfs"
+    outside.mkdir()
+    root.mkdir()
+    _make_pdf(outside / "y.pdf", "texto")
+    _symlink_or_skip(root / "link", outside, True)
+    assert [f.relative_to(root) for f in mod.get_pdf_files(root)] == [Path("link", "y.pdf")]
+
+    _symlink_or_skip(root / "y_link.pdf", outside / "y.pdf", False)
+    assert len(mod.get_pdf_files(root)) == 1
+
+
+def test_get_pdf_files_logs_unreadable_folders(tmp_path, caplog):
+    assert mod.get_pdf_files(tmp_path / "nao_existe") == []
+    assert "nao_existe" in caplog.text
+
+
+def test_process_directory_survives_missing_file(tmp_path, monkeypatch):
+    _make_pdf(tmp_path / "a.pdf", "texto")
+    real = mod.get_pdf_files
+    monkeypatch.setattr(mod, "get_pdf_files", lambda folder: real(folder) + [folder / "sumiu.pdf"])
+
+    rows = {r["Título do Arquivo"]: r["Status"] for r in mod.process_directory(tmp_path)}
+
+    assert rows == {"a.pdf": "Sucesso", "sumiu.pdf": "Erro"}
+
+
+def test_process_directory_never_starts_more_workers_than_files(tmp_path, monkeypatch):
+    _make_pdf(tmp_path / "a.pdf", "texto")
+    with open(tmp_path / "a.pdf", "ab") as f:
+        f.write(b"\n%" + b"0" * 3_000_000)
+    seen = []
+
+    class Spy(mod.ProcessPoolExecutor):
+        def __init__(self, workers, **kwargs):
+            seen.append(workers)
+            super().__init__(workers, **kwargs)
+
+    monkeypatch.setattr(mod, "ProcessPoolExecutor", Spy)
+    monkeypatch.setattr(mod.os, "cpu_count", lambda: 8)
+
+    mod.process_directory(tmp_path)
+
+    assert seen == [1]
+
+
+def test_ocr_available_finds_user_install_and_parent_prefix(tmp_path, monkeypatch):
+    monkeypatch.setattr(mod.fitz, "get_tessdata", lambda: str(tmp_path / "vazio"))
+    _no_default_tesseract(monkeypatch, tmp_path / "vazio")
+    user = tmp_path / "local" / "Programs" / "Tesseract-OCR" / "tessdata"
+    user.mkdir(parents=True)
+    (user / "por.traineddata").write_bytes(b"")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    assert mod.ocr_available()
+    assert os.environ["TESSDATA_PREFIX"] == str(user)
+
+    _no_default_tesseract(monkeypatch, tmp_path / "vazio")
+    monkeypatch.setenv("TESSDATA_PREFIX", str(user.parent))
+    assert mod.ocr_available()
+    assert os.environ["TESSDATA_PREFIX"] == str(user)
+
+
+def test_export_to_excel_handles_empty_list_long_titles_and_hidden_formulas(tmp_path):
+    out = tmp_path / "out.xlsx"
+    assert mod.export_to_excel([], out) == out
+
+    long_title = "t" * (mod.EXCEL_CELL_LIMIT + 10)
+    assert mod.export_to_excel([_row(" =1+1.pdf", VALID_A, "\n=HYPERLINK(1)", "x"), _row(long_title, "", "", "")], out)
+    ws = load_workbook(out).active
+    assert ws.cell(2, 1).quotePrefix and ws.cell(2, 3).quotePrefix
+    assert len(ws.cell(3, 1).value) <= mod.EXCEL_CELL_LIMIT
+
+
+def test_split_content_cuts_at_word_boundary():
+    text = "palavra " * 8000
+    chunks = mod.split_content(text)
+    assert "".join(chunks) == text and len(chunks) == 2
+    assert chunks[0].endswith(" ") and len(chunks[0]) <= mod.EXCEL_CELL_LIMIT
+
+
+def test_setup_console_gives_up_when_console_cannot_open(monkeypatch):
+    import ctypes
+
+    freed = []
+
+    class Kernel32:
+        GetConsoleWindow = staticmethod(lambda: 0)
+        AllocConsole = staticmethod(lambda: 1)
+        FreeConsole = staticmethod(lambda: freed.append(1))
+
+    def no_console(*args, **kwargs):
+        raise OSError("sem console")
+
+    monkeypatch.setattr(mod.sys, "platform", "win32")
+    monkeypatch.setattr(ctypes, "windll", type("W", (), {"kernel32": Kernel32}), raising=False)
+    monkeypatch.setattr(mod, "open", no_console, raising=False)
+
+    assert mod.setup_console() is False
+    assert freed
+
+
+def test_script_logs_any_character_when_output_is_redirected(tmp_path):
+    script = tmp_path / SCRIPT.name
+    shutil.copy(SCRIPT, script)
+    (tmp_path / "pdfs").mkdir()
+    (tmp_path / "pdfs" / "№ teste.pdf").write_bytes(b"nao e pdf")
+    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+
+    result = subprocess.run([sys.executable, "-B", str(script)], capture_output=True, timeout=120,
+                            creationflags=flags, env=env)
+
+    assert "№ teste.pdf".encode() in result.stdout
+    assert b"Logging error" not in result.stderr
+
+
+def test_main_checks_output_folder_and_pdfs_path_before_work(tmp_path, monkeypatch):
+    (tmp_path / "pdfs").write_text("")
+    assert mod.main(tmp_path) == 1
+
+    (tmp_path / "pdfs").unlink()
+    (tmp_path / "pdfs").mkdir()
+    calls = []
+    monkeypatch.setattr(mod, "process_directory", lambda folder, ocr: calls.append(1) or [])
+
+    def read_only(*args, **kwargs):
+        raise PermissionError("somente leitura")
+
+    monkeypatch.setattr(mod, "open", read_only, raising=False)
+    assert mod.main(tmp_path) == 1
+    assert not calls
+
+
+def test_split_content_stays_fast_on_huge_text():
+    text = "palavra " * 3_000_000
+    start = time.perf_counter()
+    chunks = mod.split_content(text)
+    assert time.perf_counter() - start < 3
+    assert "".join(chunks) == text and all(len(c) <= mod.EXCEL_CELL_LIMIT for c in chunks)
+
+
+def test_extract_does_not_flag_windows_quotes_as_garbled(tmp_path, monkeypatch):
+    _make_pdf(tmp_path / "q.pdf", "x")
+    _fake_text(monkeypatch, "\x93aspas\x94 " * 6 + "texto normal com" + "\x0c" * 3)
+
+    assert _extract(tmp_path / "q.pdf", "q.pdf", False)["Detalhes"] == ""

@@ -4,11 +4,11 @@ import multiprocessing
 import os
 import re
 import sys
-import threading
 import time
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
+from itertools import accumulate, takewhile
 from pathlib import Path
 
 try:
@@ -17,14 +17,22 @@ except ImportError:
     fitz = None
 else:
     fitz.TOOLS.mupdf_display_errors(False)
+    fitz.TOOLS.mupdf_display_warnings(False)
 
+HYPHEN = r"[-\u2010-\u2015\u2212]"
 FIND_CNJ_PATTERN = re.compile(
-    r"(?<!\d)\d{7}(?:\s?[-\u2010-\u2015\u2212]?\s?\d{2}\s?\.\s?\d{4}(?:\s?\.\s?)?\d\s?\.\s?\d{2}\s?\.\s?\d{4}|\d{13})(?!\d)",
+    rf"(?:(?<!\d)|(?<=\.\d{{4}}))(?:\d{{7}}\s?{HYPHEN}?|\d{{6}}\s?{HYPHEN})\s?\d{{2}}\s?\.\s?\d{{4}}(?:\s?\.\s?)?\d\s?\.\s?\d{{2}}\s?\.\s?\d{{4}}"
+    rf"(?:(?!\d)|(?=\d{{6,7}}\s?{HYPHEN}))|(?<!\d)\d{{20}}(?!\d)",
     re.ASCII,
 )
 ILLEGAL_XML_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff\ufffe\uffff]")
+GARBLED_CHARS = re.compile(r"[\x00-\x08\x0e-\x1f\ufffd]")
 UNDERSCORES_PATTERN = re.compile(r"_{3,}")
-EXCEL_INJECTION = re.compile(r"^[=+\-@\t\r]")
+EXCEL_INJECTION = re.compile(r"^[\t\r\n]|^\s*[=+\-@]")
+TEXT_FIXES = str.maketrans({
+    "\x0b": " ", "\x0c": " ", "\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl",
+    "\ufb03": "ffi", "\ufb04": "ffl", "\ufb05": "st", "\ufb06": "st", "\u200b": "",
+})
 
 BASE_DIR = Path(__file__).resolve().parent
 CNJ_NOT_FOUND = "Não localizado"
@@ -46,7 +54,8 @@ def setup_console() -> bool:
     try:
         sys.stdout = sys.stderr = open("CONOUT$", "w", encoding="utf-8", buffering=1)
     except OSError:
-        pass
+        kernel32.FreeConsole()
+        return False
     return True
 
 
@@ -61,18 +70,18 @@ def wait_before_closing(seconds: int = 60) -> None:
 
 
 def clean_extracted_text(text: str) -> str:
-    return " ".join(UNDERSCORES_PATTERN.sub(" ", ILLEGAL_XML_CHARS.sub("", text)).split())
+    return " ".join(UNDERSCORES_PATTERN.sub(" ", ILLEGAL_XML_CHARS.sub("", text.translate(TEXT_FIXES))).split())
 
 
 def validate_cnj(number: str) -> bool:
-    digits = re.sub(r"\D", "", number)
+    digits = re.sub(r"\D", "", number, flags=re.ASCII)
     return len(digits) == 20 and int(digits[:7] + digits[9:] + digits[7:9]) % 97 == 1
 
 
 def find_cnj_numbers(text: str) -> list[str]:
     found = {}
-    for match in FIND_CNJ_PATTERN.findall(text):
-        d = re.sub(r"\D", "", match)
+    for match in FIND_CNJ_PATTERN.findall(" ".join(text.translate(TEXT_FIXES).replace("\u00ad", "-").split())):
+        d = re.sub(r"\D", "", match, flags=re.ASCII).zfill(20)
         if validate_cnj(d):
             found[f"{d[:7]}-{d[7:9]}.{d[9:13]}.{d[13]}.{d[14:16]}.{d[16:]}"] = None
     return list(found)
@@ -81,8 +90,14 @@ def find_cnj_numbers(text: str) -> list[str]:
 def make_row(path: Path, name: str, status: str, details: str = "", text: str = "") -> dict:
     in_name, in_text = find_cnj_numbers(path.name), find_cnj_numbers(text)
     number = (in_name or in_text or [CNJ_NOT_FOUND if text else ""])[0]
-    others = "; ".join(n for n in in_text if n != number)
+    others = "; ".join(n for n in dict.fromkeys(in_name + in_text) if n != number)
     return dict(zip(COLUMNS, [name, number, others, status, details, text]))
+
+
+def page_note(count: int, total: int, singular: str, plural: str) -> str:
+    if not count:
+        return ""
+    return f"{count} de {total} {'página' if total == 1 else 'páginas'} {singular if count == 1 else plural}"
 
 
 def extract_text_from_pdf(path: Path, name: str, ocr: bool = False) -> dict:
@@ -93,17 +108,23 @@ def extract_text_from_pdf(path: Path, name: str, ocr: bool = False) -> dict:
                 return make_row(path, name, ERROR, "O arquivo não é um PDF.")
             if doc.needs_pass:
                 return make_row(path, name, ENCRYPTED)
-            pages, ocr_error, scanned = [], "", 0
+            pages, unread, garbled, failed, ocr_error = [], 0, 0, 0, ""
             for page in doc:
-                text = page.get_text()
-                if ocr and not ocr_error and not text.strip():
+                raw = page.get_text()
+                text = clean_extracted_text(raw)
+                bad = len(GARBLED_CHARS.findall(raw))
+                is_garbled = bad >= 10 and bad * 20 > len(raw)
+                has_image = not text and bool(page.get_image_info())
+                if ocr and (is_garbled or has_image or not text and page.get_drawings()):
                     try:
-                        text = page.get_text(textpage=page.get_textpage_ocr(language=OCR_LANGUAGE, full=True))
+                        textpage = page.get_textpage_ocr(language=OCR_LANGUAGE, full=True)
+                        text, is_garbled = clean_extracted_text(page.get_text(textpage=textpage)), False
                     except Exception as e:
-                        ocr_error = f"OCR falhou: {e}"
-                scanned += not text.strip() and any(b["type"] == 1 for b in page.get_text("dict")["blocks"])
+                        failed += 1
+                        ocr_error = ocr_error or str(e)
+                garbled += is_garbled
+                unread += has_image and not text
                 pages.append(text)
-            unread = f"{scanned} de {len(pages)} páginas são imagem sem texto lido." if scanned else ""
             damaged = doc.is_repaired or bool(fitz.TOOLS.mupdf_warnings())
     except fitz.EmptyFileError:
         return make_row(path, name, ERROR, "Arquivo vazio.")
@@ -111,25 +132,41 @@ def extract_text_from_pdf(path: Path, name: str, ocr: bool = False) -> dict:
         return make_row(path, name, ERROR, "Arquivo danificado ou não é um PDF.")
     except Exception as e:
         return make_row(path, name, ERROR, str(e))
-    text = clean_extracted_text(" ".join(pages))
-    details = " ".join(filter(None, [ocr_error, unread, "PDF danificado: o texto pode estar incompleto." if damaged else ""]))
-    return make_row(path, name, SUCCESS if text else ERROR if ocr_error else EMPTY, details, text)
+    text = " ".join(filter(None, pages))
+    details = " ".join(filter(None, [
+        f"OCR falhou em {failed} {'página' if failed == 1 else 'páginas'}: {ocr_error}" if failed else "",
+        page_note(unread, len(pages), "é imagem sem texto lido.", "são imagem sem texto lido."),
+        page_note(garbled, len(pages), "tem texto com codificação ilegível.", "têm texto com codificação ilegível."),
+        "PDF danificado: o texto pode estar incompleto." if damaged else "",
+    ]))
+    return make_row(path, name, SUCCESS if text else ERROR if failed else EMPTY, details, text)
 
 
 def get_pdf_files(input_dir: Path) -> list[Path]:
+    def unreadable(error: OSError) -> None:
+        logger.error(f"Pasta ignorada, sem acesso: {error.filename} ({type(error).__name__})")
+
     candidates, seen_dirs = [], set()
-    for root, dirs, names in os.walk(input_dir):
-        real = os.path.realpath(root)
+    for root, dirs, names in os.walk(input_dir, followlinks=True, onerror=unreadable):
+        dirs.sort()
+        real = os.path.normcase(os.path.realpath(root))
         if real in seen_dirs:
             dirs.clear()
             continue
         seen_dirs.add(real)
-        candidates += [Path(root, name) for name in names]
+        candidates += [Path(root, name) for name in names if name.lower().endswith(".pdf")]
     files = {}
     for p in sorted(candidates, key=lambda p: (len(p.parts), p)):
-        if p.suffix.lower() == ".pdf" and p.is_file():
-            files.setdefault(os.path.realpath(p), p)
+        if p.is_file():
+            files.setdefault(os.path.normcase(os.path.realpath(p)), p)
     return sorted(files.values())
+
+
+def file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
 
 
 def process_directory(input_dir: Path, ocr: bool = False) -> list[dict]:
@@ -151,9 +188,9 @@ def process_directory(input_dir: Path, ocr: bool = False) -> list[dict]:
         if n == total or n % interval == 0:
             logger.info(f"Progresso: {n}/{total} arquivos ({n * 100 // total}%)")
 
-    max_workers = min(8, os.cpu_count() or 1)
-    size = sum(p.stat().st_size for p in files)
-    workers = min(max_workers, total) if ocr else max(1, min(max_workers, max(total // 10, size // 1_000_000)))
+    max_workers = min(8, os.cpu_count() or 1, total)
+    size = sum(map(file_size, files))
+    workers = max_workers if ocr else min(max_workers, max(1, total // 10, size // 1_000_000))
     jobs = [(p, str(p.relative_to(input_dir)), ocr) for p in files]
     spawn = multiprocessing.get_context("spawn")
 
@@ -197,17 +234,20 @@ def process_directory(input_dir: Path, ocr: bool = False) -> list[dict]:
 
 
 def split_content(text: str) -> list[str]:
-    if len(text.encode("utf-16-le", "surrogatepass")) == 2 * len(text):
-        return [text[i:i + EXCEL_CELL_LIMIT] for i in range(0, len(text), EXCEL_CELL_LIMIT)] or [""]
-    chunks, start, units = [], 0, 0
-    for i, char in enumerate(text):
-        size = 2 if ord(char) > 0xFFFF else 1
-        if units + size > EXCEL_CELL_LIMIT:
-            chunks.append(text[start:i])
-            start, units = i, 0
-        units += size
-    chunks.append(text[start:])
-    return chunks
+    chunks, start = [], 0
+    while True:
+        window = text[start:start + EXCEL_CELL_LIMIT]
+        if len(window.encode("utf-16-le", "surrogatepass")) > 2 * EXCEL_CELL_LIMIT:
+            units = accumulate(2 if ord(char) > 0xFFFF else 1 for char in window)
+            window = window[:sum(1 for _ in takewhile(lambda used: used <= EXCEL_CELL_LIMIT, units))]
+        end = start + len(window)
+        if end >= len(text):
+            return chunks + [window]
+        space = window.rfind(" ", len(window) - 200)
+        if space > 0:
+            end = start + space + 1
+        chunks.append(text[start:end])
+        start = end
 
 
 def row_values(row: dict, chunks: list[str]) -> list[str]:
@@ -234,14 +274,14 @@ def export_to_excel(rows: list[dict], output_path: Path) -> Path | None:
         sheet = workbook.create_sheet("Dados")
 
         def text_cell(value: str) -> WriteOnlyCell:
-            value = ILLEGAL_XML_CHARS.sub("", value)
+            value = split_content(ILLEGAL_XML_CHARS.sub("", value))[0]
             cell = WriteOnlyCell(sheet, value)
             cell.data_type = "s"
             if EXCEL_INJECTION.match(value):
                 cell.quotePrefix = True
             return cell
 
-        header = COLUMNS + [f"Conteúdo ({n})" for n in range(2, max(map(len, chunks)) + 1)]
+        header = COLUMNS + [f"Conteúdo ({n})" for n in range(2, max(map(len, chunks), default=1) + 1)]
         sheet.append([text_cell(value) for value in header])
         for row, parts in zip(rows, chunks):
             sheet.append([text_cell(value) for value in row_values(row, parts)])
@@ -264,13 +304,20 @@ def export_to_excel(rows: list[dict], output_path: Path) -> Path | None:
 
 
 def ocr_available() -> bool:
-    default = Path(os.getenv("ProgramFiles", "C:/Program Files"), "Tesseract-OCR", "tessdata")
-    if not os.getenv("TESSDATA_PREFIX") and (default / f"{OCR_LANGUAGE}.traineddata").is_file():
-        os.environ["TESSDATA_PREFIX"] = str(default)
+    prefix = os.getenv("TESSDATA_PREFIX")
+    folders = [Path(prefix), Path(prefix, "tessdata")] if prefix else []
     try:
-        return Path(fitz.get_tessdata(), f"{OCR_LANGUAGE}.traineddata").is_file()
+        folders.append(Path(fitz.get_tessdata()))
     except Exception:
-        return False
+        pass
+    for var, *sub in (("ProgramFiles",), ("ProgramFiles(x86)",), ("LOCALAPPDATA", "Programs")):
+        if os.getenv(var):
+            folders.append(Path(os.environ[var], *sub, "Tesseract-OCR", "tessdata"))
+    for folder in folders:
+        if (folder / f"{OCR_LANGUAGE}.traineddata").is_file():
+            os.environ["TESSDATA_PREFIX"] = str(folder)
+            return True
+    return False
 
 
 def main(base_dir: Path = BASE_DIR) -> int:
@@ -279,19 +326,23 @@ def main(base_dir: Path = BASE_DIR) -> int:
     if missing:
         logger.error(f"Dependência ausente: {', '.join(missing)}. Execute: pip install -r requirements.txt")
         return 1
+    if input_dir.exists() and not input_dir.is_dir():
+        logger.error(f"{input_dir} é um arquivo, não uma pasta. Renomeie esse arquivo e execute novamente.")
+        return 1
     if not input_dir.is_dir():
         input_dir.mkdir()
         logger.warning(f"Pasta criada: {input_dir}. Coloque os PDFs nela e execute novamente.")
         return 1
     try:
-        if output_path.exists():
-            open(output_path, "ab").close()
+        existed = output_path.exists()
+        open(output_path, "ab").close()
+        if not existed:
+            output_path.unlink()
     except OSError as e:
-        logger.error(f"Não é possível gravar em {output_path} ({type(e).__name__}). Feche a planilha e execute novamente.")
+        logger.error(f"Não é possível gravar em {output_path} ({type(e).__name__}). Feche a planilha ou libere a pasta e execute novamente.")
         return 1
 
     start = time.perf_counter()
-    threading.Thread(target=__import__, args=("openpyxl",)).start()
     ocr = ocr_available()
     if ocr:
         logger.info("Tesseract encontrado: páginas sem texto serão lidas com OCR.")
@@ -306,11 +357,13 @@ def main(base_dir: Path = BASE_DIR) -> int:
 
 if __name__ == "__main__":
     console_created = setup_console()
+    if sys.stdout is not None:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
-        stream=sys.stdout,
+        handlers=[logging.StreamHandler(sys.stdout) if sys.stdout is not None else logging.NullHandler()],
     )
     exit_code = 1
     try:
