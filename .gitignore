@@ -1,5 +1,6 @@
 pdfs/
 *.xlsx
+*.tmp
 __pycache__/
 *.py[cod]
 /graft/

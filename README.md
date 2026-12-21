@@ -33,15 +33,15 @@ O script não tem opções de linha de comando. Se receber algum argumento, exib
 | Número do Processo | CNJ do nome do arquivo ou, na falta dele, o primeiro CNJ válido do texto |
 | Outros Processos | Demais números CNJ do nome do arquivo e do texto |
 | Status | Sucesso, Criptografado, Sem texto ou Erro |
-| Detalhes | Motivo do erro ou aviso, como arquivo vazio, arquivo que não é PDF, PDF danificado, falha de OCR, páginas escaneadas sem leitura ou texto com codificação ilegível |
+| Detalhes | Motivo do erro ou aviso, como arquivo vazio, arquivo que não é PDF, PDF danificado, falha de OCR, páginas escaneadas sem leitura, imagem que pode conter texto não lido, texto com codificação ilegível ou número CNJ inválido no nome do arquivo |
 | Conteúdo | Texto integral do acórdão |
 
 Todo número CNJ é validado pelo dígito verificador. Números com espaços ou hífens irregulares, ou sem o zero inicial, também são reconhecidos. Textos com mais de 32.767 caracteres, o limite de uma célula do Excel, continuam nas colunas `Conteúdo (2)`, `Conteúdo (3)` e seguintes, com o corte feito entre palavras sempre que possível. Todas as linhas são mantidas, inclusive as de processos repetidos.
 
 ## Comportamento automático
 
-- **OCR:** ativado quando o Tesseract com o idioma português é encontrado na pasta indicada em `TESSDATA_PREFIX` (a própria pasta `tessdata` ou a pasta acima dela), no PATH ou nas pastas padrão do Windows, inclusive a instalação apenas para o usuário atual. O OCR lê as páginas sem texto que contêm imagem ou desenho e as páginas cujo texto vem com codificação ilegível. Páginas em branco são ignoradas, e uma falha de OCR em uma página não interrompe as demais.
-- **Sem OCR:** PDFs compostos só por páginas escaneadas recebem o status Sem texto, e o log indica a instalação do Tesseract. Nos demais PDFs, o texto lido é mantido e a coluna Detalhes informa quantas páginas ficaram sem leitura ou com texto ilegível.
+- **OCR:** ativado quando o Tesseract com o idioma português é encontrado na pasta indicada em `TESSDATA_PREFIX` (a própria pasta `tessdata` ou a pasta acima dela), no PATH ou nas pastas padrão do Windows, inclusive a instalação apenas para o usuário atual. O OCR lê as páginas sem texto que contêm imagem ou desenho, as imagens que ocupam mais de 5% de uma página com texto (como trechos colados e escaneados com carimbo de assinatura) e as páginas cujo texto vem com codificação ilegível. O texto digital da página é mantido, e o texto lido das imagens vem depois dele. Escaneados que já têm camada de texto não são lidos de novo. Se a página tem símbolos que o OCR trocaria, as imagens não são lidas e a coluna Detalhes avisa. Páginas em branco são ignoradas, e uma falha de OCR em uma página não interrompe as demais.
+- **Sem OCR:** PDFs compostos só por páginas escaneadas, sem nenhum texto, recebem o status Sem texto, e o log indica a instalação do Tesseract. Nos demais PDFs, o texto lido é mantido e a coluna Detalhes informa quantas páginas ficaram sem leitura, com texto ilegível ou com imagem que pode conter texto não lido.
 - **PDFs com senha:** recebem o status Criptografado. Para processá-los, salve uma cópia sem senha na pasta.
 - **Links e subpastas:** links simbólicos e junções de pasta são seguidos, e cada arquivo é lido uma única vez. Uma subpasta sem permissão de leitura é ignorada, com mensagem de erro no log.
 - **Paralelismo:** a quantidade de processos depende do número e do tamanho dos PDFs. Cada PDF é lido em um processo isolado, de modo que um arquivo que derrube o leitor gera Erro apenas na própria linha.

@@ -447,7 +447,7 @@ def _fake_text(monkeypatch, raw, ocr_text="texto do OCR", fail_first=False):
         return raw if not args else real_get_text(self, *args, **kwargs)
 
     def get_textpage_ocr(self, **kwargs):
-        calls.append(1)
+        calls.append(kwargs)
         if fail_first and len(calls) == 1:
             raise RuntimeError("falha local")
         return object()
@@ -653,3 +653,106 @@ def test_extract_does_not_flag_windows_quotes_as_garbled(tmp_path, monkeypatch):
     _fake_text(monkeypatch, "\x93aspas\x94 " * 6 + "texto normal com" + "\x0c" * 3)
 
     assert _extract(tmp_path / "q.pdf", "q.pdf", False)["Detalhes"] == ""
+
+
+def _make_stamped_scan(path, text="Assinado eletronicamente"):
+    doc = mod.fitz.open()
+    page = doc.new_page()
+    pix = mod.fitz.Pixmap(mod.fitz.csRGB, mod.fitz.IRect(0, 0, 10, 10))
+    page.insert_image(page.rect, pixmap=pix, keep_proportion=False)
+    page.insert_textbox(page.rect, text)
+    doc.save(path)
+    doc.close()
+
+
+def test_extract_reads_stamped_scan_with_ocr(tmp_path, monkeypatch):
+    pdf = tmp_path / "scan.pdf"
+    _make_stamped_scan(pdf)
+    calls = _fake_text(monkeypatch, "Assinado eletronicamente", f"Assinado eletronicamente {VALID_A}")
+
+    row = _extract(pdf, "scan.pdf", True)
+
+    assert calls == [{"language": "por", "dpi": 300, "full": False}]
+    assert row["Número do Processo"] == VALID_A and row["Detalhes"] == ""
+
+
+def test_extract_warns_when_stamped_scan_was_not_read(tmp_path, monkeypatch):
+    pdf = tmp_path / "scan.pdf"
+    _make_stamped_scan(pdf)
+    row = _extract(pdf, "scan.pdf", False)
+    assert row["Status"] == "Sucesso" and "1 de 1 página tem imagem que pode conter texto não lido" in row["Detalhes"]
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("sem tesseract")
+
+    monkeypatch.setattr(mod.fitz.Page, "get_textpage_ocr", broken)
+    row = _extract(pdf, "scan.pdf", True)
+    assert row["Conteúdo"] == "Assinado eletronicamente"
+    assert "OCR falhou" in row["Detalhes"] and "texto não lido" in row["Detalhes"]
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_has_unread_image_handles_rotated_pages(rotation):
+    doc = mod.fitz.open()
+    page = doc.new_page(width=600, height=800)
+    pix = mod.fitz.Pixmap(mod.fitz.csRGB, mod.fitz.IRect(0, 0, 10, 10))
+    page.insert_image(mod.fitz.Rect(0, 740, 600, 800), pixmap=pix, keep_proportion=False)
+    page.set_rotation(rotation)
+    assert mod.has_unread_image(page)
+    doc.close()
+
+
+@pytest.mark.parametrize("height, reads", [(80, True), (20, False)])
+def test_extract_reads_images_inside_text_pages(tmp_path, monkeypatch, height, reads):
+    doc = mod.fitz.open()
+    page = doc.new_page(width=600, height=800)
+    page.insert_textbox(mod.fitz.Rect(0, 0, 600, 600), "palavra " * 200)
+    pix = mod.fitz.Pixmap(mod.fitz.csRGB, mod.fitz.IRect(0, 0, 10, 10))
+    page.insert_image(mod.fitz.Rect(0, 700, 600, 700 + height), pixmap=pix, keep_proportion=False)
+    doc.save(tmp_path / "print.pdf")
+    doc.close()
+    calls = []
+    monkeypatch.setattr(mod.fitz.Page, "get_textpage_ocr", lambda self, **kwargs: calls.append(kwargs) or self.get_textpage())
+
+    row = _extract(tmp_path / "print.pdf", "print.pdf", True)
+
+    assert [call["full"] for call in calls] == ([False] if reads else [])
+    assert row["Conteúdo"].count("palavra") == 200
+
+
+@pytest.mark.parametrize("rotation", [0, 90])
+def test_has_unread_image_skips_scan_with_short_text_layer(rotation):
+    doc = mod.fitz.open()
+    page = doc.new_page()
+    pix = mod.fitz.Pixmap(mod.fitz.csRGB, mod.fitz.IRect(0, 0, 10, 10))
+    page.insert_image(page.rect, pixmap=pix, keep_proportion=False)
+    page.insert_text((72, 700), "certidão", render_mode=3)
+    page.set_rotation(rotation)
+    assert not mod.has_unread_image(page)
+    doc.close()
+
+
+def test_extract_keeps_digital_text_with_unmapped_symbols(tmp_path, monkeypatch):
+    _make_stamped_scan(tmp_path / "s.pdf")
+    calls = _fake_text(monkeypatch, f"\ufffd valor {VALID_A}", "texto trocado")
+
+    row = _extract(tmp_path / "s.pdf", "s.pdf", True)
+
+    assert not calls and row["Número do Processo"] == VALID_A
+    assert "texto não lido" in row["Detalhes"]
+
+
+def test_extract_trusts_full_page_image_with_enough_text(tmp_path):
+    _make_stamped_scan(tmp_path / "ok.pdf", "palavra " * 100)
+    assert _extract(tmp_path / "ok.pdf", "ok.pdf", False)["Detalhes"] == ""
+
+
+@pytest.mark.parametrize("name, warns", [
+    (WRONG_DV, True), (WRONG_DV.replace("-", "\u2013"), True), ("000123-15.2020.8.19.0001", True),
+    ("00012341520208190001", True), (VALID_A, False), ("acórdão 2020-01-15", False),
+    ("relatorio 12345-6.2021", False),
+])
+def test_make_row_warns_about_invalid_number_in_file_name(name, warns):
+    row = mod.make_row(Path(f"{name}.pdf"), "x.pdf", "Sucesso", "", f"cita {VALID_A}")
+    assert row["Número do Processo"] == VALID_A
+    assert ("nome do arquivo" in row["Detalhes"]) == warns

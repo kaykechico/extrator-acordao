@@ -27,6 +27,7 @@ FIND_CNJ_PATTERN = re.compile(
 )
 ILLEGAL_XML_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff\ufffe\uffff]")
 GARBLED_CHARS = re.compile(r"[\x00-\x08\x0e-\x1f\ufffd]")
+NAME_LIKE_CNJ = re.compile(rf"\d{{5,}}\s?{HYPHEN}\s?\d+\s?\.\s?\d{{4}}\s?\.\s?\d|(?<!\d)\d{{20}}(?!\d)", re.ASCII)
 UNDERSCORES_PATTERN = re.compile(r"_{3,}")
 EXCEL_INJECTION = re.compile(r"^[\t\r\n]|^\s*[=+\-@]")
 TEXT_FIXES = str.maketrans({
@@ -37,7 +38,10 @@ TEXT_FIXES = str.maketrans({
 BASE_DIR = Path(__file__).resolve().parent
 CNJ_NOT_FOUND = "Não localizado"
 EXCEL_CELL_LIMIT = 32767
+SCAN_MAX_CHARS = 400
+MIN_IMAGE_AREA = 0.05
 OCR_LANGUAGE = "por"
+OCR_DPI = 300
 SUCCESS, ENCRYPTED, EMPTY, ERROR = "Sucesso", "Criptografado", "Sem texto", "Erro"
 COLUMNS = ["Título do Arquivo", "Número do Processo", "Outros Processos", "Status", "Detalhes", "Conteúdo"]
 
@@ -90,6 +94,8 @@ def find_cnj_numbers(text: str) -> list[str]:
 def make_row(path: Path, name: str, status: str, details: str = "", text: str = "") -> dict:
     in_name, in_text = find_cnj_numbers(path.name), find_cnj_numbers(text)
     number = (in_name or in_text or [CNJ_NOT_FOUND if text else ""])[0]
+    if not in_name and NAME_LIKE_CNJ.search(path.name):
+        details = f"{details} O número no nome do arquivo não é um CNJ válido: confira o processo.".strip()
     others = "; ".join(n for n in dict.fromkeys(in_name + in_text) if n != number)
     return dict(zip(COLUMNS, [name, number, others, status, details, text]))
 
@@ -100,6 +106,23 @@ def page_note(count: int, total: int, singular: str, plural: str) -> str:
     return f"{count} de {total} {'página' if total == 1 else 'páginas'} {singular if count == 1 else plural}"
 
 
+def has_unread_image(page) -> bool:
+    area = page.rect * page.derotation_matrix
+    images = [fitz.Rect(image["bbox"]) & area for image in page.get_image_info()]
+    covered = sum(map(abs, images)) / abs(area)
+    if covered <= MIN_IMAGE_AREA:
+        return False
+    chars = 0
+    for span in page.get_texttrace():
+        box = fitz.Rect(span["bbox"])
+        center = (box.tl + box.br) / 2
+        if any(center in image for image in images):
+            if span["type"] == 3:
+                return False
+            chars += len(span["chars"])
+    return chars < SCAN_MAX_CHARS * covered
+
+
 def extract_text_from_pdf(path: Path, name: str, ocr: bool = False) -> dict:
     try:
         fitz.TOOLS.reset_mupdf_warnings()
@@ -108,21 +131,25 @@ def extract_text_from_pdf(path: Path, name: str, ocr: bool = False) -> dict:
                 return make_row(path, name, ERROR, "O arquivo não é um PDF.")
             if doc.needs_pass:
                 return make_row(path, name, ENCRYPTED)
-            pages, unread, garbled, failed, ocr_error = [], 0, 0, 0, ""
+            pages, unread, partial, garbled, failed, ocr_error = [], 0, 0, 0, 0, ""
             for page in doc:
                 raw = page.get_text()
                 text = clean_extracted_text(raw)
                 bad = len(GARBLED_CHARS.findall(raw))
                 is_garbled = bad >= 10 and bad * 20 > len(raw)
                 has_image = not text and bool(page.get_image_info())
-                if ocr and (is_garbled or has_image or not text and page.get_drawings()):
+                is_partial = not is_garbled and bool(text) and has_unread_image(page)
+                keep_text = is_partial and "\ufffd" in page.get_text(flags=0)
+                if ocr and not keep_text and (is_garbled or is_partial or has_image or not text and page.get_drawings()):
                     try:
-                        textpage = page.get_textpage_ocr(language=OCR_LANGUAGE, full=True)
+                        textpage = page.get_textpage_ocr(language=OCR_LANGUAGE, dpi=OCR_DPI, full=not is_partial)
                         text, is_garbled = clean_extracted_text(page.get_text(textpage=textpage)), False
+                        is_partial = False
                     except Exception as e:
                         failed += 1
                         ocr_error = ocr_error or str(e)
                 garbled += is_garbled
+                partial += is_partial
                 unread += has_image and not text
                 pages.append(text)
             damaged = doc.is_repaired or bool(fitz.TOOLS.mupdf_warnings())
@@ -136,6 +163,7 @@ def extract_text_from_pdf(path: Path, name: str, ocr: bool = False) -> dict:
     details = " ".join(filter(None, [
         f"OCR falhou em {failed} {'página' if failed == 1 else 'páginas'}: {ocr_error}" if failed else "",
         page_note(unread, len(pages), "é imagem sem texto lido.", "são imagem sem texto lido."),
+        page_note(partial, len(pages), "tem imagem que pode conter texto não lido.", "têm imagem que pode conter texto não lido."),
         page_note(garbled, len(pages), "tem texto com codificação ilegível.", "têm texto com codificação ilegível."),
         "PDF danificado: o texto pode estar incompleto." if damaged else "",
     ]))
